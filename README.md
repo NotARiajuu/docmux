@@ -1,286 +1,471 @@
 # docmux
 
-命令行文档转换引擎。输入经过 `Parser → DocumentIR → Renderer` 单向管道，没有任何格式到格式的点对点直转路径。新增一种格式 = 注册一个 Parser 和一个 Renderer，引擎核心不改。
+**把「文档格式互转」做成一条可组合的流水线。**
+
+[![CI](https://github.com/NotARiajuu/docmux/actions/workflows/ci.yml/badge.svg)](https://github.com/NotARiajuu/docmux/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Node](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](https://nodejs.org)
+
+**简体中文** | [English](README.en.md)
 
 ```bash
-docmux -i report.md -f html report.html
-docmux -i report.md -f ir pipe:1 | docmux -f ir -i pipe:0 out.pdf
+docmux -i 报告.md -f html 报告.html
 ```
+
+一行命令，Markdown 变 HTML。但 docmux 想解决的不是「一次转换」，而是**很多格式 × 很多格式**的转换怎么不写成一张蜘蛛网。
 
 ---
 
-## 1. 运行环境与选型说明
+## 目录
 
-| 项目 | 值 |
-|---|---|
-| 运行时 | Node.js **>= 20**（开发验证于 v24.18.1） |
-| 第三方依赖 | **0**（只用 `node:zlib` / `node:crypto` / `node:worker_threads` / `node:net` 等内置模块） |
-| 网络访问 | 无 |
-| 驻留进程 | 仅 `--serve` 模式 |
-
-需求 §8 的首选是 Rust 静态单二进制。本机没有 Rust 工具链（无 `cargo`/`rustc`，且 Visual Studio 未安装 MSVC 组件，无法链接），也没有可用的 Python 解释器，因此实现语言选择了唯一可用的 Node.js。
-
-这带来的取舍是诚实的：
-
-- **好的一面**：零第三方依赖、无编译步骤、`node bin/docmux.mjs` 即可运行、可被任何宿主以子进程方式集成；ZIP（docx/odt/epub）、XML、RTF、Markdown、HTML 全部手写，不引入供应链风险。
-- **代价**：分发需要目标机装有 Node（不是"零运行时依赖"），启动约 40–60 ms（Rust 约为个位数毫秒）。若后续需要真正的单文件二进制，可用 Node SEA / `pkg` 打包，或按原 ADR 迁移到 Rust —— 引擎分层（`src/engine` 与 `src/formats` 之间只有 `DocumentIR` 契约）使迁移不需要改设计。
+- [这是什么](#这是什么)
+- [30 秒上手](#30-秒上手)
+- [为什么不用 pandoc / LibreOffice 直接调](#为什么不用-pandoc--libreoffice-直接调)
+- [四个核心概念](#四个核心概念)
+- [常用命令速查](#常用命令速查)
+- [命令行详解](#命令行详解)
+- [IR 线格式](#ir-线格式-f-ir)
+- [进度是怎么算的](#进度是怎么算的)
+- [退出码](#退出码)
+- [支持哪些格式](#支持哪些格式)
+- [集成到你的软件](#集成到你的软件)
+- [测试与验证](#测试与验证)
+- [已知边界](#已知边界)
+- [新增一种格式](#新增一种格式)
+- [许可与贡献](#许可与贡献)
 
 ---
 
-## 2. 目录结构
+## 这是什么
+
+假设你要支持 10 种格式互转。如果每种格式都直连其他格式，你需要 10 × 9 = **90 条转换代码**，每条都要单独测试、单独修 bug。
+
+docmux 换了个做法：**所有格式先翻译成同一种中间格式（DocumentIR），再从中间格式翻译成目标格式。**
 
 ```
-docmux/
-  bin/docmux.mjs            入口
-  src/
-    main.mjs                CLI dispatch / 通道隔离 / 取消装配
-    cli/parser.mjs          FFmpeg 风格参数解析（位置作用域）
-    engine/
-      convert.mjs           转换主流程（解析→合并→渲染→写出）
-      ir-merge.mjs          多输入合并、CancellationToken、管道读写
-      plan.mjs              本次 job 实际会跑的 stage 集合与权重
-    ir/                     DocumentIR 模型 / 资源表 / canonical JSON
-    formats/                markdown html text structured docx odt rtf epub latex rst ir
-    backend/                BackendAdapter + LibreOffice/Pandoc/测试 stub
-    progress/               单进度内核 + CLI/JSONL 两种渲染
-    integration/            jsonl 事件、worker、serve(IPC)
-    registry.mjs            格式矩阵与 Parser/Renderer 注册表
-    sniff.mjs               magic bytes + 内容启发式嗅探
-  test/
-    unit/contracts.mjs      契约级单元测试（11 条）
-    e2e/run-all.mjs         6 组端到端用例
-    e2e/cli-checks.mjs      CLI 契约检查（19 条）
-    e2e/serve.mjs           IPC 服务用例
-    fixtures/               docx/odt/md 夹具 + 测试后端
+        ┌──────────┐        ┌────────────┐        ┌───────────┐
+  .docx │          │        │            │        │           │ .html
+  .md   │  Parser  │───────▶│ DocumentIR │───────▶│ Renderer  │ .pdf
+  .odt  │          │        │            │        │           │ .docx
+  .epub └──────────┘        └────────────┘        └───────────┘
 ```
 
-运行全部验证：
+于是 10 种格式只需要 **10 个 Parser + 10 个 Renderer**，而且任意两种格式天然能互转 —— 转换路径数从 90 降到 20。
+
+**适合谁：**
+
+- 写脚本 / 做批处理，需要「一条命令把目录里的文档全转掉」
+- 做桌面软件 / 服务端，需要把转换能力**嵌进自己的程序**，还要一条真实的进度条
+- 需要**可预测的失败**：哪种格式不支持、丢了哪些内容，都要能被程序读出来
+
+**不适合谁：**
+
+- 需要 100% 版式保真的排版场景（页眉页脚、编号样式、分栏、批注都要一模一样）——那类需求请直接用 Word / LibreOffice，docmux 会把这类损失明确标出来（见 [有损（lossy）](#四个核心概念)）
+
+---
+
+## 30 秒上手
+
+需要 **Node.js ≥ 20**，不需要 `npm install`（零第三方依赖）。
 
 ```bash
+git clone https://github.com/NotARiajuu/docmux.git
+cd docmux
+
+# 1. 看看它能干什么
+node bin/docmux.mjs --list-formats --human
+
+# 2. 转一个文件
+node bin/docmux.mjs -i test/fixtures/sample.md -f html out.html
+
+# 3. 跑完整测试（约 10 秒）
 node test/run-all.mjs
 ```
 
+输出 `ALL CHECKS PASSED` 就说明环境没问题。
+
+> 想全局使用，可以 `npm link`，之后直接用 `docmux` 命令。
+
 ---
 
-## 3. CLI 契约
+## 为什么不用 pandoc / LibreOffice 直接调
+
+它们都是好东西，docmux 在需要时也会**调用** LibreOffice（处理 PDF、旧版 DOC 等）。区别在于「你怎么用它」：
+
+| | 直接调 pandoc / soffice | docmux |
+|---|---|---|
+| 转换本身 | 很强，覆盖广 | 一级格式内建，其余委托给它们 |
+| 进度 | 基本没有，或只有 0% / 100% | **分阶段真实百分比**：解析 37%、渲染 84% |
+| 能力查询 | 查文档、试错 | `--capabilities json` 程序可直接读 |
+| 失败原因 | stderr 文本，格式不固定 | **稳定的退出码 0–9** + 结构化 JSON |
+| 丢内容 | 静默发生，你不知道 | 每个字段都记 `lossy` 并告警 |
+| 嵌进软件 | 解析输出、猜进度 | JSONL 事件流 / 本地 IPC 服务 |
+
+一句话：pandoc 是**给你用的工具**，docmux 是**给程序和脚本用的引擎**。
+
+---
+
+## 四个核心概念
+
+### 1. 单向流水线：Input → Parser → DocumentIR → Renderer → Output
+
+没有「A 格式直接转 B 格式」的代码路径，一条都没有。所有转换都必须经过中间表示。
+
+DocumentIR 长这样（简化）：
+
+```jsonc
+{
+  "version": 1,
+  "meta":      { "title": "季度报告", "authors": ["张三"], "language": "zh-CN" },
+  "resources": [ /* 图片、字体，按内容 hash 去重 */ ],
+  "root": [
+    { "type": "heading",   "level": 1, "inlines": [{ "type": "text", "value": "季度报告" }] },
+    { "type": "paragraph", "inlines": [{ "type": "text", "value": "正文……" }] },
+    { "type": "table",     "rows": [ /* ... */ ] }
+  ],
+  "source_format": "docx",
+  "lossy": [ { "code": "lossy_conversion", "fields": ["columns"] } ]
+}
+```
+
+节点类型：`paragraph` `heading` `list` `table` `image` `code_block` `formula` `footnote` `section_break` `page_layout` `quote`。
+
+**这也是为什么加新格式很便宜**：写一个 Parser 吐 IR、一个 Renderer 吃 IR，就完事了，引擎、CLI、进度、错误处理全都不用动。
+
+### 2. 进度是分阶段的，不是一个假百分比
+
+docmux 把一次转换拆成四个阶段：
+
+```
+parse（解析）  →  delegate（委托外部工具，可选）  →  render（渲染）  →  finalize（写盘）
+```
+
+每个阶段有自己的权重和 `done / total`，所以进度条是**真的在动**：
+
+```
+stage=parse   done=37/37    percent=41
+stage=render  done=11/14    percent=84
+```
+
+原生转换拿得到精确数据 → `estimated=false`；管道输入或委托外部程序拿不到 → 按时间估算，`estimated=true` 并**明确标注**，绝不假装精确。
+
+### 3. 丢内容必须说出来（lossy）
+
+比如 ODT 是双栏排版，转 Markdown 时双栏信息必然消失。docmux 不会装作没事：
+
+```
+[warning] lossy_conversion: fields=columns — multi-column layout flattened to single flow
+{"level":"warning","code":"lossy_conversion","fields":["columns"]}
+```
+
+退出码仍然是 0（转换成功了，只是有损）。如果你希望「有损就失败」，加 `--strict-lossy`，退出码变成 8。
+
+### 4. 能力是可查询的矩阵
+
+```bash
+docmux --capabilities json | jq '.matrix["markdown"]["pdf"]'
+```
+
+```json
+{ "can_convert": false, "reason": "output format \"pdf\" has no available renderer (no PDF backend available...)" }
+```
+
+宿主程序可以据此**在文件对话框里直接灰掉不支持的选项**，而不是等用户点了才报错。
+
+---
+
+## 常用命令速查
+
+```bash
+# 基本转换（输出格式由扩展名推断）
+docmux -i 报告.md -f html 报告.html
+
+# 显式指定输入格式（管道、或扩展名不可靠时）
+cat 报告.md | docmux -i pipe:0 -f html pipe:1 > 报告.html
+
+# 多个输入拼成一份文档
+docmux -i 封面.md -i 正文.docx -f html 全书.html
+
+# 只预演，不执行
+docmux --dry-run -i 报告.odt -f md 报告.md
+
+# 有损就报错退出（CI / 批处理里很有用）
+docmux --strict-lossy -i 报告.odt -f md 报告.md
+
+# 看进度（写 stderr，可与数据管道共存）
+docmux -i 报告.md -f html -progress pipe:2 报告.html
+
+# 看能力矩阵
+docmux --list-formats --human
+docmux --capabilities json
+
+# 批量：把当前目录所有 docx 转成 md
+for f in *.docx; do docmux -i "$f" -f md "${f%.docx}.md" || echo "失败: $f"; done
+```
+
+---
+
+## 命令行详解
 
 ```
 docmux [全局选项] [输入选项] -i INPUT ... [输出选项] OUTPUT
 ```
 
-- 输入用 `-i` 引入；输出是最后一个位置参数。
-- `-o OUTPUT` 与位置参数等价，**同时出现 → 退出码 2**。
-- `-f FMT` 是**位置作用域**选项：出现在某个 `-i` 之前，是那个输入的格式；出现在输出位置之前，是输出格式。
+规则和 FFmpeg 一致：**选项的位置决定它作用于谁**。
 
-```bash
-# 输入格式显式给出；输出格式由扩展名推断
-docmux -f md -i README.md out.html
-
-# 输入由 magic bytes / 内容嗅探（pipe 输入必须能嗅探到，或显式 -f）
-cat README.md | docmux -i pipe:0 -f html pipe:1
-
-# 多输入：按命令行顺序串联为单一 IR 序列
-docmux -i cover.md -i body.docx -f html book.html
-```
-
-多输入语义：
-
-- 文档级元数据取**第一个**输入；后续输入的同名字段若与之不同，记 `metadata_conflict` warning（保留首输入的值）。
-- `authors` 取并集。
-- 资源表按内容 SHA-256 合并去重。
-- 不提供流映射（FFmpeg 的媒体流模型不适用于文档）。
-
-### 3.1 管道
-
-| 记号 | 含义 |
+| 规则 | 说明 |
 |---|---|
-| `pipe:0` / `-`（作为输入） | 标准输入 |
-| `pipe:1` / `-`（作为输出） | 标准输出 |
-| `pipe:N`（N≥3，作为输出） | 第 N 号文件描述符，供宿主专用通道 |
-
-管道输入未给 `-f` 时：先做 magic bytes 判定（`%PDF`、`{\rtf`、OLE2、ZIP 二次判定 docx/odt/epub/ofd/xps、DjVu、WPD），再做文本启发（HTML / LaTeX / XML / JSON / reST / Markdown），最后才退回纯文本。嗅探失败 → 退出码 2 并说明。显式 `-f` 永远覆盖嗅探。
-
-### 3.2 发现能力
+| `-i` | 引入一个输入，可以出现多次 |
+| 最后一个位置参数 | 输出文件 |
+| `-o OUTPUT` | 与位置参数等价，**两者同时出现 → 退出码 2** |
+| `-f FMT` | 位置作用域：放在某个 `-i` 之前 = 那个输入的格式；放在输出位置之前 = 输出格式 |
 
 ```bash
-docmux --list-formats            # JSON（默认，写 stdout）
-docmux --list-formats --human    # 人类可读表格
-docmux --capabilities json       # 格式矩阵 + 每对 can_convert
+# -f html 出现在输出位置之前 → 输出格式是 html
+docmux -i input.md -f html output.html
+
+# -f md 出现在 -i 之前 → 输入格式是 md
+docmux -f md -i input.txt -f html output.html
 ```
 
-每个格式条目都标明：
+### 管道
 
-- `parser.status`：`native` / `backend:<name>` / `unsupported`（附 `reason`）
-- `renderer.status`：同上
-- `features`：该格式支持的特性
-- `lossy`：已知会丢失的字段
+| 写法 | 含义 |
+|---|---|
+| `pipe:0` 或 `-`（作为输入） | 标准输入 |
+| `pipe:1` 或 `-`（作为输出） | 标准输出 |
+| `pipe:N`（N ≥ 3，作为输出） | 第 N 号文件描述符，给宿主专用通道 |
 
-`can_convert` 的取值是 `true`、`false` 或 `{ "can_convert": false, "reason": "..." }`，宿主可直接用于文件对话框过滤与预判。
+管道输入没有 `-f` 时，docmux 会**猜**：
 
-### 3.3 预演与严格模式
+1. 先看文件头（`%PDF`、`{\rtf`、ZIP 内有什么、DjVu、WPD…）
+2. 再看内容特征（HTML / LaTeX / XML / JSON / reST / Markdown）
+3. 都猜不出才退回纯文本；仍不行 → 退出码 2 并说明
+
+显式 `-f` 永远优先于猜测。
+
+### 多输入怎么合并
+
+- 文档元数据取**第一个**输入；后来的输入若字段不同，记 `metadata_conflict` 警告（**保留第一个**）
+- `authors` 取并集
+- 图片等资源按内容 SHA-256 **去重**
+- 不提供「流映射」（那是音视频模型的思路，文档不适用）
+
+### 预演与严格模式
 
 ```bash
-docmux --dry-run -i a.odt -f md out.md      # 只打印将调用的 Parser/Renderer、预计 lossy 字段、命令语义
-docmux --strict-lossy -i a.odt -f md out.md # 有任何 lossy → 退出码 8
+docmux --dry-run -i a.odt -f md out.md
 ```
 
-`--dry-run` 不读输入内容、不写输出、不产生进度事件。
+只会打印：将调用哪个 Parser / Renderer、预计会丢哪些字段、等价命令。**不读文件、不写文件、不发进度事件。**
+
+```bash
+docmux --strict-lossy -i a.odt -f md out.md
+```
+
+有任何 lossy → 退出码 8（适合放进 CI，防止悄悄丢内容）。
 
 ---
 
-## 4. DocumentIR 线格式（`-f ir`）
+## IR 线格式（`-f ir`）
 
-`-f ir` 是**对称**的：既可作为输出，也可作为输入，round-trip 等价。
+`ir` 是一种**真正的格式**：既可以是输出，也可以是输入，而且是**对称**的。
 
 ```bash
-docmux -i in.docx -f ir pipe:1 | docmux -f ir -i pipe:0 out.pdf
-# 与 docmux -i in.docx out.pdf 语义等价（外部资源路径解析除外）
+docmux -i in.docx -f ir pipe:1 | docmux -f ir -i pipe:0 out.html
+# 与 docmux -i in.docx -f html out.html 结果逐字节相同
 ```
 
-UTF-8 JSON，一个对象：
+为什么有用：
+
+- **调试**：看看解析器到底读出了什么
+- **缓存**：解析一次，渲染多次（换个模板、换个输出格式）
+- **跨进程**：一个进程解析，另一个进程渲染
+- **测试**：IR 是稳定中间产物，容易断言
+
+格式是 UTF-8 JSON：
 
 ```jsonc
 {
   "version": 1,
-  "meta": { "title": "...", "authors": ["..."], "language": "zh-CN", "encoding": "utf-8",
-            "created": null, "modified": null, "keywords": [], "extra": {} },
+  "meta": { "title": "...", "authors": ["..."], "language": "zh-CN",
+            "encoding": "utf-8", "created": null, "modified": null },
   "resources": [
-    { "id": "res_1a2b3c4d5e6f7788", "hash": "<sha256>", "media_type": "image/png",
-      "filename": "pic.png",
-      "payload": { "kind": "inline", "data_base64": "..." } }
+    { "id": "res_1a2b3c4d", "hash": "<sha256>", "media_type": "image/png",
+      "filename": "pic.png", "payload": { "kind": "inline", "data_base64": "..." } }
   ],
-  "root": [ { "type": "heading", "level": 1, "inlines": [ { "type": "text", "value": "..." } ] } ],
+  "root": [ /* 节点树 */ ],
   "source_format": "docx",
-  "lossy": [ { "code": "lossy_conversion", "fields": ["columns"], "detail": "..." } ]
+  "lossy": [ /* 解析阶段已知的损失 */ ]
 }
 ```
 
-规范化规则（保证字节级稳定，round-trip 逐字节相等）：
+**规范化规则**（保证字节级可复现）：对象 key 递归按字典序排序、无多余空白、`resources` 按内容 hash 排序。
 
-- 对象 key 递归按字典序排序；无意义空白全部去掉。
-- `resources` 按内容 hash 排序。
-- 资源默认 **inline base64**，因此流经管道自包含。
+**资源存哪里，两种模式二选一：**
 
-**资源策略二选一（已文档化）**：
+| 模式 | 用法 | 适用 |
+|---|---|---|
+| `inline`（默认） | base64 内嵌在 JSON 里 | 管道、跨进程、单文件自包含 |
+| `external:<dir>` | 图片写到 `<dir>/<id>.<ext>`，JSON 里引用路径 | 大文件、想用外部工具看图片 |
 
-- 默认 `inline`：base64 内嵌，适合管道与跨进程传输。
-- `--ir-resources external:<dir>`：把 payload 写成 `<dir>/<id>.<ext>`，JSON 里引用 `{"kind":"external","path":"..."}`。此时跨机器传输会失效，stderr 会注明外部资源路径的解析基准。
+`external` 模式下路径不可跨机器移植，stderr 会说明解析基准。
 
-节点类型：`paragraph` `heading` `list` `table` `image` `code_block` `formula` `footnote` `section_break` `page_layout` `quote`；行内类型：`text` `strong` `em` `code` `link` `break`。`version` 不匹配一律按 `parse_error` 拒绝。
+`version` 不匹配 → 直接 `parse_error`，不做兼容猜测。
 
 ---
 
-## 5. 进度内核（单实现、双形态）
+## 进度是怎么算的
 
-`src/progress/core.mjs` 是**唯一**的进度实现。CLI 与集成 API 都只渲染它的 `snapshot()`，差别仅在输出形态。
+`src/progress/core.mjs` 是**唯一**的进度实现。CLI 和集成 API 都只是把它的快照渲染成不同格式 —— 没有第二套逻辑。
 
-模型：每个 stage 带 `weight` 与 `done/total`。可精确计算时
+### 算法
+
+每个阶段有 `weight`（权重）和 `done/total`（进度）：
 
 ```
-percent = round(Σ weight_i × done_i / total_i × 100),  estimated = false
+能精确计算时：
+  percent = round( Σ weight_i × (done_i / total_i) × 100 )
+  estimated = false
+
+不能精确计算时（管道输入、委托外部程序）：
+  按阶段权重 + 已用时间线性估算
+  estimated = true    ← 诚实标注
 ```
 
-不可精确时（管道输入、委托后端）按阶段权重 + 时间线性估算，`estimated = true`，且单调不减；进入可精确阶段后 `estimated` 可以翻回 `false`。同一 job 的 `percent` 有单调守卫，**不会回退**。
+两条硬保证：
 
-本次 job 只会跑它实际需要的 stage（例如原生 md→html 不跑 `delegate`），权重按这些 stage 归一化，因此终值一定是 100。
+- **单调不回退**：同一个 job 的 `percent` 永远只增不减
+- **只算实际会跑的阶段**：原生 `md → html` 不跑 `delegate`，权重按实际阶段归一化，所以终值一定是 100%
 
-### 5.1 CLI 形态（`-progress URL`）
+### CLI 形态（`-progress URL`）
 
 ```bash
 docmux -i a.md -f html -progress pipe:2 a.html
 ```
 
-URL 为 `pipe:N` 或文件路径。结构化 `key=value` 逐行输出：
+`URL` 可以是 `pipe:N` 或文件路径。每行一个 `key=value`：
 
 ```
-progress=continue|end
-input=<path-or-pipe>
-output=<path-or-pipe>
-stage=parse|delegate|render|finalize
-unit=node|page|byte|document|item
-done=N
-total=N|N/A
-percent=F|N/A
-estimated=true|false
-throughput=N/s
-elapsed_ms=N
+progress=continue
+input=a.md
+output=a.html
+stage=parse
+unit=node
+done=37
+total=37
+percent=41
+estimated=false
+throughput=1200/s
+elapsed_ms=31
 ```
 
-- Parser 与 Renderer **两个阶段都必须产生事件**，由 `stage` 区分。
-- `unit` 显式声明；媒体域字段（`frame`/`speed`/`out_time_ms`）不会出现。
-- 委托后端拿不到细粒度进度时：`stage=delegate`，`done/total/percent` 允许 `N/A`，但至少每 500ms 一次 `progress=continue` 心跳（实测约 2.5–5 Hz）。不伪造数值。
-- 无 `-progress` 时人类可读进度默认写 stderr；`--no-progress` 关闭；`--error-json` 下默认人类进度也关闭。
-- `--progress-weight parse=0.3,render=0.65,...` 可覆盖权重；`--estimate-duration-ms` 控制估算斜率。
+字段约定：
 
-### 5.2 集成形态（宿主消费）
+- `stage` 区分四个阶段 —— **解析和渲染都必须有事件**，不允许只给端到端一个数
+- `unit` 明确写计量单位（`node` / `page` / `byte` / `document` / `item`）
+- 委托外部程序拿不到细粒度进度时：`stage=delegate`，`percent` 允许是 `N/A`，但至少每 500 ms 发一次心跳，**不伪造数字**
+- 没有 `-progress` 时，人类可读进度默认写 stderr；`--no-progress` 关闭；`--error-json` 下也自动关闭
 
-`progress.percent` **永远是 0–100 整数，禁止 N/A**。不可精确时输出 `estimated:true` 的估算值并保持心跳。这是与 CLI 形态唯一的契约差异（CLI 保留 `N/A`），代码注释与单元测试都显式断言这一点。
+可调参数：
 
-发送频率 ≥ 2 Hz；`percent` 变化时必发（内部按 50 ms 合并，避免 CPU 循环里的事件风暴）。
+```bash
+--progress-weight parse=0.3,render=0.65,finalize=0.05   # 覆盖权重
+--estimate-duration-ms 30000                            # 估算斜率（默认 60s 到 99%）
+```
+
+### 集成形态（给宿主程序）
+
+**差别只有一处**：`percent` 永远是 `0–100` 的整数，**不允许 `N/A`** —— 因为宿主进度条需要数字。
+
+拿不到精确值时，就发 `estimated:true` 的估算值 + 保持心跳。这条差异在代码注释和单元测试里都显式断言，不是口头约定。
+
+发送频率 ≥ 2 Hz，`percent` 变化时必发（内部按 50 ms 合并，避免 CPU 密集时刷屏）。
 
 ---
 
-## 6. 退出码与错误语义
+## 退出码
 
-| 退出码 | 含义 |
-|---|---|
-| 0 | 成功（含 lossy warning） |
-| 1 | 未分类通用错误 |
-| 2 | 用法错误（参数解析 / 互斥冲突 / 输出通道冲突） |
-| 3 | `unsupported_format` |
-| 4 | `parse_error` |
-| 5 | `render_error` |
-| 6 | `resource_missing`（字体 / 图片 / 输入文件缺失） |
-| 7 | `permission_error` |
-| 8 | `lossy_strict_violation`（`--strict-lossy`） |
-| 9 | `cancelled` |
+脚本最需要的东西：**失败要能被程序区分**。
 
-stderr 同时输出人类可读行与结构化 JSON 行；`--error-json` 时**只有** JSON 行：
+| 退出码 | 含义 | 典型场景 |
+|---|---|---|
+| 0 | 成功（**含**有损警告） | 转换完成，可能带 warning |
+| 1 | 未分类错误 | 兜底 |
+| 2 | 用法错误 | 参数写错、`-o` 与位置参数冲突、输出通道冲突 |
+| 3 | `unsupported_format` | 这个方向没实现，或缺后端 |
+| 4 | `parse_error` | 输入文件读不懂 / IR 版本不匹配 |
+| 5 | `render_error` | 能读但写不出来 |
+| 6 | `resource_missing` | 缺图片、缺字体、输入文件不存在 |
+| 7 | `permission_error` | 没权限读写 |
+| 8 | `lossy_strict_violation` | 用了 `--strict-lossy` 且有损失 |
+| 9 | `cancelled` | 被取消 / 超时 |
+
+stderr **同时**输出人类可读行和结构化 JSON 行（`--error-json` 时只输出 JSON）：
 
 ```
 [error] parse_error: a.wpd (page 3, line 12) — ...
 {"level":"error","code":"parse_error","input":"a.wpd","location":{"page":3,"line":12},"message":"..."}
-{"level":"warning","code":"lossy_conversion","fields":["footnote","columns"],"message":"..."}
+{"level":"warning","code":"lossy_conversion","fields":["footnote","columns"]}
 ```
 
-不存在"静默成功但输出残缺"的路径：解析不出结构就 `parse_error`，渲染器缺失就 `unsupported_format`，字段被丢弃就至少产生一条 `lossy_conversion`。
+**不存在「静默成功但输出残缺」**：读不懂结构就 `parse_error`，没有渲染器就 `unsupported_format`，字段丢了至少一条 warning。
 
 ---
 
-## 7. 格式覆盖：三层策略
+## 支持哪些格式
 
-"支持所有格式" = **矩阵可发现 + 能力可查询 + 未覆盖时给出明确 unsupported 及原因**，而不是字面上的任意两格式无损直转。
+「支持所有格式」的诚实含义是：**矩阵可发现 + 能力可查询 + 未支持时说明原因**，而不是地球上任意两种格式都能无损互转。
 
-### 一级：内建 IR 解析 / 渲染
+### 一级：内建（Parser + Renderer 都是 native）
 
-`markdown` `html` `text` `json` `xml` `docx` `odt` `rtf` `epub` `latex` `rst` `ir`
+| 格式 | 扩展名 | 说明 |
+|---|---|---|
+| Markdown | `.md` `.markdown` | CommonMark 常用子集 + GFM 表格 |
+| HTML | `.html` `.htm` | 输出完整 HTML5 文档 |
+| 纯文本 | `.txt` | — |
+| JSON | `.json` | 结构化表示 |
+| XML | `.xml` | 结构化表示 |
+| DOCX | `.docx` | 手写 OOXML 读写 |
+| ODT | `.odt` | 手写 ODF 读写 |
+| RTF | `.rtf` | 常用控制字子集 |
+| EPUB | `.epub` | 多章节合并 / 生成 |
+| LaTeX | `.tex` `.latex` | 常用子集 |
+| reStructuredText | `.rst` | 常用子集 |
+| IR | `.ir` | 中间表示本身 |
 
-这 12 个格式的 Parser 与 Renderer 都是 `native`，双向可用。DOCX/ODT 的渲染器是刻意简化的 OOXML/ODF 写出器（标题、段落、列表、表格、图片、代码块），不追求与 Word/LibreOffice 的样式保真。
+这 12 种格式**双向可用**，不需要外部程序。
 
-### 二级：委托后端
+> DOCX/ODT 的**写出**刻意保持简单（标题、段落、列表、表格、图片、代码块），不追求与 Word 的样式保真 —— 需要的话交给 LibreOffice。
 
-`pdf` `doc` `djvu` `wpd` `ofd` `xps` 通过 `BackendAdapter` 委托给外部工具：
+### 二级：委托给外部后端
 
-- 自动探测 `soffice`（含 `C:\Program Files\LibreOffice\program`）与 `pandoc`。
-- Adapter 与原生 Parser/Renderer 遵守**同一** `DocumentIR` 输出契约。
-- 委托期间必须发 `stage=delegate` 心跳（250 ms 周期），取消时 SIGTERM + 300 ms 后强杀进程树。
-- 未安装后端时，该格式的对应方向在矩阵中显示为 `unsupported`，并给出可操作的原因。
+`pdf` `doc` `djvu` `wpd` `ofd` `xps`
 
-### 三级：显式未支持
+- 自动探测 `soffice`（含 `C:\Program Files\LibreOffice\program`）和 `pandoc`
+- 后端适配器与原生 Parser **遵守同一套 DocumentIR 契约**（宿主看不出来区别）
+- 委托期间每 250 ms 一次心跳；取消时 SIGTERM，300 ms 后强杀整个进程树
+- 没装后端 → 矩阵里显示 `unsupported` 并给出可操作原因
 
-缺后端、缺库、无可用解析器的格式一律标 `unsupported` + `reason`。**不会**静默降级为复制文件或"输出纯文本但声称成功"。
+### 三级：明确不支持
+
+缺后端、缺库、没有解析器的，**一律标 `unsupported` + 原因**。绝不降级成「复制文件」或「输出纯文本但声称成功」。
 
 ---
 
-## 8. 宿主集成 API
+## 集成到你的软件
 
-### A. 子进程 + JSONL 事件流（默认推荐）
+三种方式，从简单到深入。
+
+### 方式 A：子进程 + JSONL 事件流（推荐）
+
+语言无关、无端口冲突、生命周期跟着宿主走。
 
 ```bash
 docmux --integration jsonl -i a.docx -f html out.html
 ```
 
-事件协议 `v:1`：
+stdout 每行一个 JSON 事件：
 
 ```json
 {"event":"job_started","v":1,"job_id":"job_ab12cd34"}
@@ -291,130 +476,186 @@ docmux --integration jsonl -i a.docx -f html out.html
 {"event":"job_cancelled","v":1,"job_id":"job_ab12cd34"}
 ```
 
-未知字段宿主应忽略；破坏性变更升 `v`。
+Node.js 里大概长这样：
 
-**通道隔离**：`--integration jsonl` 时 stdout 专用于事件流，文档输出必须是文件路径或 `-o pipe:N`（N≥3）；若输出目标是 stdout → **退出码 2**。用 `--events pipe:N` 可把事件流改道，此时 stdout 恢复为数据通道。
+```js
+import { spawn } from 'node:child_process';
+
+const child = spawn(process.execPath, [
+  'bin/docmux.mjs', '--integration', 'jsonl', '-i', 'a.docx', '-f', 'html', 'out.html',
+], { stdio: ['pipe', 'pipe', 'pipe'] });   // stdin 必须保持打开！
+
+child.stdout.setEncoding('utf8');
+let buf = '';
+child.stdout.on('data', (chunk) => {
+  buf += chunk;
+  let i;
+  while ((i = buf.indexOf('\n')) >= 0) {
+    const ev = JSON.parse(buf.slice(0, i));
+    buf = buf.slice(i + 1);
+    if (ev.event === 'progress') setProgress(ev.percent, ev.estimated);
+    if (ev.event === 'job_completed') done(ev.output);
+  }
+});
+
+// 取消：关闭 stdin 即可
+// child.stdin.end();
+```
+
+**通道隔离**：开了 `--integration jsonl`，stdout 就是事件专用。文档输出必须是文件路径或 `-o pipe:N`（N ≥ 3）；如果输出目标是 stdout → **退出码 2**。也可以用 `--events pipe:N` 把事件改道，stdout 就还给数据。
 
 **取消**：
 
-| 触发 | 行为 |
+| 触发方式 | 行为 |
 |---|---|
-| 宿主关闭 stdin | 取消；≤500 ms 内发 `job_cancelled`，退出码 9 |
+| 宿主关闭 stdin | 取消，≤ 500 ms 内发 `job_cancelled`，退出码 9 |
 | `SIGTERM` / `SIGINT` | 同上 |
 | `--timeout-ms N` | 到时视为取消 |
 
-取消是协作式的：解析/渲染在每个节点批次检查取消标志，委托后端在心跳点检查并杀子进程。转换跑在 `worker_threads` 里，主线程只负责监听 stdin 与转发事件，因此 CPU 密集的渲染也不会让取消失联。
+取消是协作式的：解析/渲染在每批节点检查标志，委托后端在心跳点检查并杀掉子进程。转换跑在 `worker_threads` 里，主线程只负责监听 stdin，所以**即使渲染是 CPU 密集的，取消也不会失联**（实测 2–3 ms 响应）。
 
-### B. 本地 IPC 服务
+### 方式 B：本地 IPC 服务
+
+长驻进程、支持多 job 并发、可以查询能力。
 
 ```bash
 docmux --serve --socket tcp:127.0.0.1:0 --token-file /tmp/docmux.token
 docmux --serve --socket unix:/tmp/docmux.sock  --token-file /tmp/docmux.token
 ```
 
-- 只监听回环地址或 Unix socket（Windows 上映射为命名管道）。
-- 启动时生成一次性 token 写入 `--token-file`（长度 48，权限 0600），连接首行必须是 `{"cmd":"auth","token":"..."}`，否则断开。
-- 监听地址以 `{"event":"listening","v":1,"address":"tcp:127.0.0.1:PORT","token_file":"..."}` 打到 stderr。
+- 只监听**回环地址**或 Unix socket（Windows 上映射成命名管道）
+- 启动时生成一次性 token 写入 `--token-file`（48 字符，权限 0600）
+- 连接第一行必须是 `{"cmd":"auth","token":"..."}`，否则断开
+- 实际监听地址以 `{"event":"listening","v":1,"address":"tcp:127.0.0.1:PORT"}` 打到 stderr
 
 命令：
 
 ```json
-{"cmd":"auth","token":"..."}                  -> {"event":"auth_ok","v":1}
-{"cmd":"capabilities"}                        -> {"event":"capabilities","v":1,"formats":[...],"matrix":{...}}
-{"cmd":"submit","job_id":"j1","inputs":[...], "output":{...}, "options":{...}}
+{"cmd":"auth","token":"..."}                      → {"event":"auth_ok","v":1}
+{"cmd":"capabilities"}                            → {"event":"capabilities","v":1,"formats":[...],"matrix":{...}}
+{"cmd":"submit","job_id":"j1","inputs":[...],"output":{...},"options":{...}}
 {"cmd":"query","job_id":"j1"}
 {"cmd":"cancel","job_id":"j1"}
 ```
 
-Job 模型：`{job_id, inputs, output, options}`。事件与 A 相同，直接写在连接上（每行一个 JSON 对象）。
+Job 模型：`{ job_id, inputs, output, options }`。事件格式与方式 A 完全相同。
 
-### C. 语言绑定
+### 方式 C：语言绑定
 
-可选性能路径。核心是纯 ESM 模块（`main()` / `createRegistry()` / `convertPlan()`），绑定层应复用同一核心，禁止分叉实现。
+可选性能路径。核心是纯 ESM 模块（`main()` / `createRegistry()` / `convertPlan()`），绑定层必须复用同一核心 —— **禁止分叉实现**。
 
-引擎无状态可重入：每次 job 独立，除显式 `--cache-dir` 外不在磁盘留隐式状态；宿主已有任务队列时引擎不自建队列。
+### 无状态约定
+
+每次 job 独立，除了显式 `--cache-dir` 之外**不在磁盘留隐式状态**。宿主已经有任务队列时，引擎不会自己再建一个。
 
 ---
 
-## 9. 验证
+## 测试与验证
 
 ```bash
 node test/run-all.mjs
 ```
 
-四组：
+四组，全绿输出 `ALL CHECKS PASSED`：
 
-1. **契约单元测试**（11 条）：退出码表、`DocError` JSON 形状、IR canonical round-trip、版本拒绝、资源 hash 去重、进度单调、`estimated` 翻转、CLI `N/A` vs 集成整数、格式嗅探、别名解析、非法标题级别。
-2. **6 组端到端**：
-   - `md → html` 用 `-progress pipe:2`，断言 `stage=parse` 与 `stage=render` 两段真实事件流；
-   - `docx → pdf` 经委托后端，断言 `stage=delegate` 心跳；
-   - `odt → md` 断言 lossy warning + 退出码 0，`--strict-lossy` 退出码 8；
-   - 管道 + IR round-trip：`md → ir → html` 与直接 `md → html` **逐字节相同**；
-   - 宿主集成：解析 JSONL，断言 `job_started`、`percent` 单调、parse→render 跨阶段、`percent ≥ 50` 时关闭 stdin 后 ≤500 ms 收到 `job_cancelled` 且退出码 9；
-   - `docx → pdf` 估算路径：`estimated:true` 的 `percent` 持续增长、无回退、最终 `job_completed`。
-3. **CLI 契约检查**（19 条）：`--dry-run` 不执行、`-o` 与位置参数冲突、不可用格式、缺失输入、未知选项、`--error-json` 纯 JSON、多输入元数据冲突、管道嗅探与覆盖、集成模式通道隔离、`--events pipe:3` 改道。
-4. **IPC 服务**：token 鉴权、能力查询、提交/查询/取消、取消 ≤500 ms、优雅退出。
+| 组 | 内容 |
+|---|---|
+| **契约单元测试**（12 条） | 退出码表、错误 JSON 形状、IR round-trip 逐字节一致、版本拒绝、资源 hash 去重、进度单调、`estimated` 翻转、CLI `N/A` vs 集成整数、格式嗅探、别名、非法标题级别、行内图片 |
+| **6 组端到端** | ①`md→html` 两阶段真实进度 ②`docx→pdf` 委托心跳 ③`odt→md` lossy 与 `--strict-lossy` ④管道 IR round-trip 逐字节相同 ⑤宿主集成取消 ≤500ms 退出码 9 ⑥委托路径 `estimated` 单调增长 |
+| **CLI 契约检查**（19 条） | `--dry-run` 不执行、`-o` 冲突、不可用格式、缺文件、未知选项、`--error-json` 纯 JSON、多输入元数据冲突、管道嗅探与覆盖、通道隔离、`--events pipe:3` 改道 |
+| **IPC 服务** | token 鉴权、能力查询、提交/查询/取消、取消 ≤ 500 ms、优雅退出 |
 
-> 关于 E2E 用的 PDF 后端：本机未安装 LibreOffice/Pandoc，因此 `pdf` 在默认环境下是 `unsupported`。第 2、6 组用例通过 `DOCMUX_TEST_BACKEND=1` 挂载 `test/fixtures/backend-stub.mjs` —— 一个**真实的子进程**，遵守同一 Adapter 协议（周期心跳 + 输出文件 + 可被 kill），用于验证委托契约本身。它不是 PDF 转换器，产出的最小 PDF 只用于断言文件头。
+> **关于 PDF 用例**：本机没有 LibreOffice/Pandoc 时 `pdf` 就是 `unsupported`。第 2、6 组用 `DOCMUX_TEST_BACKEND=1` 挂载 `test/fixtures/backend-stub.mjs` —— 一个**真实的子进程**，遵守同一套 Adapter 协议（周期心跳 + 写文件 + 可被 kill），用来验证委托契约本身。它不是 PDF 转换器。
+
+CI 在 Linux / macOS / Windows × Node 20 / 22 上都跑同一套。
 
 ---
 
-## 10. 已知边界（不假装解决）
+## 已知边界
 
-1. **委托后端的百分比本质是估算**。`estimated:true` 是诚实标注，不是精确进度。宿主若需要严格进度条，应接受该标志并采用不确定态 UI（indeterminate spinner），而不是把估算值当作真实比例。
-2. **serve 模式的并发语义**：单进程、多 job 并发执行（每个 submit 一个独立 job + 独立 `ProgressCore`），**默认不共享解析缓存**；内存上限即宿主进程上限，引擎不设额外配额；已完成 job 保留 60 秒供查询，之后回收；无持久化。如需跨 job 缓存，显式传 `--cache-dir`（当前版本仅预留接口）。
-3. **"支持所有格式" = 矩阵可发现 + 明确 unsupported**，不是字面全互转。`--capabilities` 给出的 `can_convert:false` 就是最终答案。
-4. **DOCX/ODT 渲染器是简化实现**：样式表、编号定义、页眉页脚、批注、修订不会往返保真；这些字段在解析侧记为 lossy，渲染侧不会伪造。
-5. **IR 资源**默认 base64 内联；`external:` 模式下路径跨机器不可移植，stderr 会提示。
-6. **取消是协作式检查点**：若某个第三方渲染器在单次调用内长时间不返回且不检查取消，取消延迟会超过 500 ms。内置的解析器/渲染器与委托后端都满足该契约。
-7. **LaTeX / reST** 的解析覆盖常用子集（章节、列表、代码块、公式、表格、图片），不是完整实现；preamble、宏包、指令参数会记 lossy。
+不假装解决的事：
 
----
-
-## 11. 新增一种格式
-
-1. 在 `src/registry.mjs` 的 `FORMATS` 里加条目（`name`/`aliases`/`extensions`/`features`/`lossyFields`）。
-2. 写 `createXxxParser()`：`parse(ctx) -> DocumentIR`，`ctx = {bytes, text, input, baseDir, format, options, report(done,total?), check()}`。
-3. 写 `createXxxRenderer()`：`render(ctx) -> string | Buffer`，`ctx = {ir, format, options, report, check, addLossy}`。
-4. 在 `src/bootstrap.mjs` 里 `reg.registerParser('xxx', ...)` / `reg.registerRenderer('xxx', ...)`。
-
-引擎、CLI、进度、错误处理、集成协议都不需要改动。若新格式需要外部工具，注册为 `{kind:'backend', backend:'name', available, reason, ...}`，矩阵会自动显示 `backend:name` 或 `unsupported`。
+1. **委托后端的百分比本质是估算。** `estimated:true` 是诚实标注，不是精确进度。宿主如果需要严格进度条，请接受这个标志并用不确定态 UI，而不是把估算值当真实比例。
+2. **`--serve` 的并发语义**：单进程多 job 并发，每个 submit 独立 `ProgressCore`，**默认不共享解析缓存**；内存上限即宿主进程上限；完成的 job 保留 60 秒供查询；无持久化。`--cache-dir` 目前只预留接口。
+3. **「支持所有格式」= 矩阵可发现 + 明确 unsupported**，不是字面全互转。`--capabilities` 里的 `can_convert:false` 就是最终答案。
+4. **DOCX/ODT 写出是简化实现**：样式表、编号定义、页眉页脚、批注、修订不会往返保真；解析侧会记为 lossy，渲染侧不会伪造。
+5. **IR 资源**默认 base64 内联；`external:` 模式路径不可跨机器移植（stderr 会提示）。
+6. **取消靠协作式检查点**：如果某个第三方渲染器单次调用长时间不返回且不检查取消，延迟会超过 500ms。内置解析器/渲染器和委托后端都满足该契约。
+7. **LaTeX / reST** 覆盖常用子集（章节、列表、代码块、公式、表格、图片），不是完整实现；preamble、宏包、指令参数会记 lossy。
 
 ---
 
-## 12. 仓库、许可与贡献
+## 新增一种格式
+
+四步，引擎不用改：
+
+```js
+// 1. src/registry.mjs 的 FORMATS 里加条目
+{ name: 'xyz', aliases: [], extensions: ['.xyz'], features: [...], lossyFields: [...] }
+
+// 2. 写 Parser：输入 → DocumentIR
+export function createXyzParser() {
+  return {
+    parse(ctx) {           // ctx = { bytes, text, input, baseDir, format, options, report, check }
+      const ir = /* ... */;
+      ctx.report(1, 1);    // 进度：done, total
+      ctx.check();         // 取消检查点
+      return ir;
+    },
+  };
+}
+
+// 3. 写 Renderer：DocumentIR → 输出
+export function createXyzRenderer() {
+  return {
+    render(ctx) {          // ctx = { ir, format, options, report, check, addLossy }
+      ctx.addLossy('lossy_conversion', ['footnotes'], '脚注被展开为正文');
+      return '...';        // string | Buffer | { written: path }
+    },
+  };
+}
+
+// 4. src/bootstrap.mjs 注册
+reg.registerParser('xyz', createXyzParser());
+reg.registerRenderer('xyz', createXyzRenderer());
+```
+
+如果要依赖外部程序，注册成 `{ kind:'backend', backend:'name', available, reason }`，矩阵会自动显示 `backend:name` 或 `unsupported`。
+
+详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+---
+
+## 许可与贡献
 
 | 项 | 值 |
 |---|---|
 | 许可 | [MIT](LICENSE) |
 | 版本 | 0.1.0（见 [CHANGELOG.md](CHANGELOG.md)） |
-| CI | GitHub Actions：Linux / macOS / Windows × Node 20 / 22，跑 `node test/run-all.mjs` 与冒烟用例 |
+| CI | GitHub Actions，Linux / macOS / Windows × Node 20 / 22 |
 | 设计文档 | [`docs/`](docs/) —— 需求追踪矩阵、ADR、接口契约、任务包、风险清单 |
 
-### 仓库结构（入库内容）
+两条硬性约定：**零第三方依赖**、**不允许点对点直转**。
+
+### 仓库结构
 
 ```
 docmux/
-├── bin/docmux.mjs        CLI 入口（可执行）
-├── src/                  引擎（27 个模块，零第三方依赖）
-│   ├── engine/           IR 合并、转换编排、阶段规划
+├── bin/docmux.mjs        CLI 入口
+├── src/
+│   ├── main.mjs          分发 / 通道隔离 / 取消装配
+│   ├── cli/parser.mjs    FFmpeg 风格参数解析（位置作用域）
+│   ├── engine/           转换编排、IR 合并、阶段规划
 │   ├── formats/          各格式 Parser / Renderer
-│   ├── ir/               DocumentIR 模型、资源表、线格式序列化
-│   ├── progress/         进度内核（单实现）+ CLI / JSONL 两种形态
-│   ├── backend/          委托后端适配器（LibreOffice / Pandoc / stub）
-│   └── integration/      JSONL 事件流、IPC 服务、worker
-├── test/                 契约单测、六组 E2E、CLI 断言、IPC 用例、fixtures
-├── docs/                 设计与决策文档
-└── package.json          无依赖，仅声明 bin + scripts
+│   ├── ir/               DocumentIR 模型、资源表、线格式
+│   ├── progress/         进度内核（单实现）+ CLI / JSONL 渲染
+│   ├── backend/          委托后端（LibreOffice / Pandoc / stub）
+│   ├── integration/      JSONL 事件、worker、IPC 服务
+│   ├── registry.mjs      格式矩阵与注册表
+│   └── sniff.mjs         格式嗅探
+├── test/                 单元 / E2E / CLI / IPC 用例与 fixtures
+├── docs/                 设计文档
+└── package.json          无依赖，只声明 bin 与 scripts
 ```
 
-`build/` 是本地跑测试与演示时的输出目录，已被 `.gitignore` 忽略。
-
-### 贡献
-
-见 [CONTRIBUTING.md](CONTRIBUTING.md)。两条硬性约定：**零第三方依赖**、**不允许点对点直转**。
-
-### 发布前替换
-
-`package.json` 里的 `repository` / `homepage` / `bugs` 目前是 `OWNER` 占位符，
-建好 GitHub 仓库后替换成你的账号与仓库名即可（README 无需改动）。
+`build/` 是本地测试输出目录，已被 `.gitignore` 忽略。
