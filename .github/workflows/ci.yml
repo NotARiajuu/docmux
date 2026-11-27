@@ -10,6 +10,11 @@ jobs:
   test:
     name: node ${{ matrix.node }} / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    # GitHub 共享的 macOS runner 经常长时间排队、甚至直接取消：
+    #   "The job was not acquired by Runner of type hosted even after multiple attempts"
+    # 所以 macOS 覆盖保留为「尽力而为」：真跑起来且失败仍会出现在 job 列表里，
+    # 但不会因为没有可用的 macOS runner 而让整个 workflow 变红。
+    continue-on-error: ${{ matrix.os == 'macos-13' }}
     strategy:
       fail-fast: false
       matrix:
