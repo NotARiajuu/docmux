@@ -90,8 +90,18 @@ export class BackendAdapter {
       }, timeoutMs);
 
       const cancelOff = cancel?.onCancel?.(() => {
-        killTree(child.pid, child);
-        graceTimer = setTimeout(() => killTree(child.pid, child), 300);
+        if (settled) return;
+        // Notify *now* and reap in the background: the contract is "the host
+        // learns about cancellation within 500ms", not "the process tree is
+        // fully dead within 500ms". `taskkill /T` can block for hundreds of
+        // milliseconds on a loaded CI runner, which would otherwise leak into
+        // the cancellation latency.
+        settled = true;
+        cleanup();
+        try { child.kill('SIGKILL'); } catch { /* already gone */ }
+        const reap = setTimeout(() => killTree(child.pid, child), 150);
+        if (reap.unref) reap.unref();
+        reject(new Error('cancelled by host'));
       });
 
       const cleanup = () => {

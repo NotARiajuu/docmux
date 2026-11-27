@@ -71,6 +71,9 @@ async function runAgainstServer({ address, tokenFile, child }) {
 
   const socket = net.connect({ host: m[1], port: Number(m[2]) });
   socket.setEncoding('utf8');
+  // The server shuts down at the end of this test; a late RST must not turn
+  // into an unhandled 'error' event on the client socket.
+  socket.on('error', () => { /* expected during teardown */ });
   const incoming = [];
   let sockBuf = '';
   socket.on('data', (chunk) => {

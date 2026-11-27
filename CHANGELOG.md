@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **委托后端取消延迟**：`BackendAdapter` 收到取消时不再等待 `taskkill /T` 返回，而是立即让 job 进入取消态、把进程树回收放到后台（150ms 后）。
+  此前在负载较高的 Windows CI 上，`/T` 自身的阻塞会让 `job_cancelled` 延迟到 864ms，超出 500ms 契约。
+- **serve 用例**：客户端 socket 增加 `error` 监听，避免服务端关闭时的 `ECONNRESET` 变成未捕获异常。
+
 ### 文档
 
 - **重写 README**：改为面向首次接触者的叙述结构（是什么 / 为什么 / 30 秒上手 / 核心概念 / 速查表），
