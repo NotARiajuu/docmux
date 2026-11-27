@@ -3,6 +3,7 @@
 **Document conversion as a pipeline you can compose.**
 
 [![CI](https://github.com/NotARiajuu/docmux/actions/workflows/ci.yml/badge.svg)](https://github.com/NotARiajuu/docmux/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/NotARiajuu/docmux)](https://github.com/NotARiajuu/docmux/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](https://nodejs.org)
 
