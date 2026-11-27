@@ -1,0 +1,14 @@
+# 统一按 LF 入库，避免 Windows/macOS 协作时整文件 diff
+* text=auto eol=lf
+
+# 明确二进制，禁止任何换行/编码转换
+*.docx  binary
+*.odt   binary
+*.pdf   binary
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.webp  binary
+*.zip   binary
+*.ico   binary

@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: node ${{ matrix.node }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node: [20, 22]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Print runtime
+        run: node --version
+
+      - name: Contract tests + E2E + CLI + IPC
+        run: node test/run-all.mjs
+
+      - name: Smoke — help / formats matrix
+        run: |
+          node bin/docmux.mjs --help
+          node bin/docmux.mjs --list-formats --human
+          node bin/docmux.mjs --capabilities json
+
+      - name: Smoke — md to html to ir round-trip
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ci-out
+          node bin/docmux.mjs --no-progress -i test/fixtures/sample.md -f html ci-out/a.html
+          node bin/docmux.mjs --no-progress -i test/fixtures/sample.md -f ir pipe:1 > ci-out/a.ir.json
+          node bin/docmux.mjs --no-progress -f ir -i ci-out/a.ir.json -f html ci-out/b.html
+          node -e "const fs=require('fs');const a=fs.readFileSync('ci-out/a.html');const b=fs.readFileSync('ci-out/b.html');if(!a.equals(b)){console.error('IR round-trip mismatch');process.exit(1)}console.log('IR round-trip byte-identical:',a.length,'bytes')"
+
+      - name: Upload artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-output-${{ matrix.os }}-${{ matrix.node }}
+          path: build/
+          if-no-files-found: ignore
+          retention-days: 7

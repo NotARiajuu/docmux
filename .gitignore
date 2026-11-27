@@ -1,0 +1,24 @@
+# 依赖（本项目零运行时依赖，此处仅备用）
+node_modules/
+package-lock.json
+
+# 构建与测试产物（build/ 是本地跑测试/演示的输出目录，不入库）
+build/
+dist/
+out/
+coverage/
+*.tgz
+
+# 日志
+*.log
+npm-debug.log*
+yarn-error.log*
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
+*~

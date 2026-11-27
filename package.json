@@ -1,0 +1,54 @@
+{
+  "name": "docmux",
+  "version": "0.1.0",
+  "description": "Hub-and-Spoke document conversion engine — one IR, N formats, real per-stage progress (CLI + JSONL/IPC integration API)",
+  "type": "module",
+  "bin": {
+    "docmux": "./bin/docmux.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "test": "node test/run-all.mjs",
+    "unit": "node -e \"import('./test/unit/contracts.mjs').then(m => m.runUnitTests())\"",
+    "e2e": "node test/e2e/run-all.mjs",
+    "e2e:cli": "node test/e2e/cli-checks.mjs",
+    "e2e:serve": "node test/e2e/serve.mjs",
+    "fixtures": "node test/fixtures/make-fixtures.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "document",
+    "conversion",
+    "converter",
+    "markdown",
+    "docx",
+    "odt",
+    "epub",
+    "latex",
+    "restructuredtext",
+    "cli",
+    "pipeline",
+    "ir",
+    "ffmpeg-style",
+    "jsonl",
+    "ipc"
+  ],
+  "author": "我不是戏神",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NotARiajuu/docmux.git"
+  },
+  "homepage": "https://github.com/NotARiajuu/docmux#readme",
+  "bugs": {
+    "url": "https://github.com/NotARiajuu/docmux/issues"
+  }
+}

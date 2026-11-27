@@ -1,0 +1,35 @@
+# Changelog
+
+本文件记录 docmux 的可见变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
+版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
+
+## [Unreleased]
+
+## [0.1.0] - 2026-11-27
+
+首个可运行版本。
+
+### 新增
+
+- **Hub-and-Spoke 架构**：`Input → Parser → DocumentIR → Renderer → Output`，
+  引擎只做格式路由、IR 生命周期与进度聚合（`src/engine/convert.mjs`），禁止点对点直转。
+- **DocumentIR**：树状节点（段落 / 标题 / 列表 / 表格 / 图片 / 代码块 / 公式 / 脚注 / 分节符 / 页面布局）、
+  文档元数据、按内容 hash 去重的资源表、来源格式标识、lossy 记录（`src/ir/*`）。
+- **一级格式（内建 Parser + Renderer）**：Markdown、HTML、纯文本、JSON、XML、DOCX、ODT、RTF、EPUB、LaTeX、reStructuredText、IR。
+- **IR 线格式 `-f ir`**：规范化 JSON（key 排序、资源按 hash 排序），支持 `--ir-resources external:<dir>`，
+  `docmux -i in.docx -f ir pipe:1 | docmux -f ir -i pipe:0 out.pdf` 与直转字节等价。
+- **CLI 契约**：FFmpeg 风格位置作用域（`-i` / `-o` / `-f`）、`pipe:0` / `pipe:1` / `-`、多输入串联、
+  magic bytes 与内容嗅探、`--list-formats`（JSON / `--human`）、`--capabilities json`、`--dry-run`。
+- **进度内核（单实现双形态）**：`ProgressCore` 一次实现，CLI 形态输出 `percent=N/A` + `estimated`，
+  集成形态输出 0–100 整数；parse 与 render 两阶段都产生事件；单调不回退；delegate 阶段 ≥2Hz 心跳。
+- **错误语义**：退出码 0–9 稳定映射；stderr 人类行 + 结构化 JSON 行（`--error-json` 仅 JSON）；
+  lossy 默认 warning + 退出码 0，`--strict-lossy` 升级为 8。
+- **三层格式策略**：内建 / 委托后端（`BackendAdapter`，LibreOffice、Pandoc 探测）/ 显式 `unsupported` 并给出原因。
+- **宿主集成**：`--integration jsonl`（JSONL 事件流，`v:1`）、`--serve --socket unix|tcp`（一次性 token、
+  auth/capabilities/submit/query/cancel）、stdio 关闭或 SIGTERM 即取消（退出码 9，实测 ≤500ms）。
+- **测试**：契约单测 12 项、六组端到端用例、19 项 CLI 契约断言、IPC 服务用例。
+
+### 已知边界
+
+见 README §10：委托后端的百分比本质是估算；无 LibreOffice/Pandoc 时 PDF 与旧式二进制格式为 `unsupported`；
+"支持所有格式" 指矩阵可发现 + 明确信号，不是字面意义上的任意两格式无损互转。
