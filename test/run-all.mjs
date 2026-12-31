@@ -28,6 +28,9 @@ for (const r of unit) {
 process.stdout.write('\n== e2e: 6 cases ==\n');
 if (runNode('test/e2e/run-all.mjs') !== 0) failed += 1;
 
+process.stdout.write('\n== documents: content and output integrity ==\n');
+if (runNode('test/e2e/documents.mjs') !== 0) failed += 1;
+
 process.stdout.write('\n== cli: contract checks ==\n');
 if (runNode('test/e2e/cli-checks.mjs') !== 0) failed += 1;
 

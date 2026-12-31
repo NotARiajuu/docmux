@@ -632,7 +632,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 | Item | Value |
 |---|---|
 | License | [MIT](LICENSE) |
-| Version | 0.1.0 (see [CHANGELOG.md](CHANGELOG.md)) |
+| Version | 0.2.0 (see [CHANGELOG.md](CHANGELOG.md)) |
 | CI | GitHub Actions — Linux / macOS / Windows × Node 20 / 22 |
 | Design docs | [`docs/`](docs/) — requirements matrix, ADRs, interface contracts, task packages, risk list |
 

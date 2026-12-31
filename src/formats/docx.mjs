@@ -40,7 +40,7 @@ export function createDocxParser() {
 
       // Known-lossy package parts (explicitly reported, never silently dropped).
       const lossyParts = [];
-      if ([...zip.keys()].some((k) => /^word\/header\d*\.xml$/.test(k))) lossyParts.push('headers_footers');
+      if ([...zip.keys()].some((k) => /^word\/(?:header|footer)\d*\.xml$/.test(k))) lossyParts.push('headers_footers');
       if (zip.has('word/comments.xml')) lossyParts.push('comments');
       if ([...zip.keys()].some((k) => /^word\/(footnotes|endnotes)\.xml$/.test(k))) lossyParts.push('footnotes_partial');
       if (lossyParts.length) state.lossy.push(lossy('lossy_conversion', lossyParts, 'package parts not fully mapped to IR'));
@@ -107,11 +107,15 @@ function parseCoreProps(xml) {
 
 function headingLevelFor(p, styleNames) {
   const pPr = firstChild(p, 'w:pPr');
+  const outline = attr(firstChild(pPr, 'w:outlineLvl'), 'w:val');
+  if (outline != null && /^\d$/.test(outline)) {
+    return Number(outline) < 9 ? Math.min(6, Number(outline) + 1) : 0;
+  }
   const style = firstChild(pPr, 'w:pStyle');
   const id = attr(style, 'w:val');
   if (!id) return 0;
   const name = styleNames.get(id) ?? id;
-  const m = /^(?:heading|überschrift|titre)\s*(\d)$/i.exec(name) ?? /^(\d)$/.exec(name) ?? /^Heading(\d)$/i.exec(id);
+  const m = /^(?:heading|überschrift|titre|标题|標題|見出し)\s*(\d)$/i.exec(name) ?? /^(\d)$/.exec(name) ?? /^Heading(\d)$/i.exec(id);
   if (m) return Math.min(6, Math.max(1, Number(m[1])));
   if (/^title$/i.test(name)) return 1;
   return 0;
@@ -119,7 +123,8 @@ function headingLevelFor(p, styleNames) {
 
 function isListParagraph(p) {
   const pPr = firstChild(p, 'w:pPr');
-  return Boolean(firstChild(pPr, 'w:numPr'));
+  const num = firstChild(pPr, 'w:numPr');
+  return !!num && attr(firstChild(num, 'w:numId'), 'w:val') !== '0';
 }
 
 function convertBody(body, state, ctx) {
@@ -177,20 +182,25 @@ function detectOrdered(p) {
   return attr(ilvl, 'w:val') === '1';
 }
 
+function runFlag(props, name) {
+  const el = firstChild(props, name);
+  return !!el && !/^(0|false|off)$/i.test(attr(el, 'w:val') ?? '');
+}
+
 function convertRuns(p, state) {
   const out = [];
   const walkRuns = (node, style, targetArray = out) => {
     for (const child of node.children) {
       if (child.name === 'w:r') {
         const rPr = firstChild(child, 'w:rPr');
-        const strong = Boolean(firstChild(rPr, 'w:b'));
-        const em = Boolean(firstChild(rPr, 'w:i'));
+        const strong = runFlag(rPr, 'w:b');
+        const em = runFlag(rPr, 'w:i');
         const runOut = [];
         for (const rc of child.children) {
           if (rc.name === 'w:t') {
             const t = textContent(rc);
             if (t) runOut.push({ kind: 'text', value: t });
-          } else if (rc.name === 'w:br') {
+          } else if (rc.name === 'w:br' || rc.name === 'w:cr') {
             runOut.push({ kind: 'break' });
           } else if (rc.name === 'w:tab') {
             runOut.push({ kind: 'text', value: '\t' });
@@ -204,10 +214,10 @@ function convertRuns(p, state) {
           if (r.kind === 'break') targetArray.push(inlineBreak());
           else if (r.kind === 'image') targetArray.push({ type: 'image', resource_id: r.id, alt: '', title: null });
           else {
-            let text = r.value;
-            if (strong) targetArray.push(inlineStrong([inlineText(text)]));
-            else if (em) targetArray.push(inlineEm([inlineText(text)]));
-            else targetArray.push(inlineText(text));
+            let node = inlineText(r.value);
+            if (em) node = inlineEm([node]);
+            if (strong) node = inlineStrong([node]);
+            targetArray.push(node);
           }
         }
       } else if (child.name === 'w:hyperlink') {
@@ -348,7 +358,7 @@ ${body.join('\n')}
 
       const relsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-${state.rels.map((r) => `<Relationship Id="${r.id}" Type="${r.type}" Target="${escapeXml(r.target)}"/>`).join('\n')}
+${state.rels.map((r) => `<Relationship Id="${r.id}" Type="${r.type}" Target="${escapeXml(r.target)}"${r.external ? ' TargetMode="External"' : ''}/>`).join('\n')}
 </Relationships>`;
 
       const core = docxCoreProps(ir.meta);
@@ -395,7 +405,10 @@ function docxRun(text, { bold = false, italic = false, mono = false } = {}) {
   if (italic) props.push('<w:i/>');
   if (mono) props.push('<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/>');
   const rPr = props.length ? `<w:rPr>${props.join('')}</w:rPr>` : '';
-  return `<w:r>${rPr}<w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r>`;
+  const content = escapeXml(text)
+    .replace(/\t/g, '</w:t><w:tab/><w:t xml:space="preserve">')
+    .replace(/\r\n?|\n/g, '</w:t><w:br/><w:t xml:space="preserve">');
+  return `<w:r>${rPr}<w:t xml:space="preserve">${content}</w:t></w:r>`;
 }
 
 function docxInline(inlines, state, style = {}) {
@@ -409,7 +422,7 @@ function docxInline(inlines, state, style = {}) {
       case 'break': return '<w:r><w:br/></w:r>';
       case 'link': {
         const id = `rIdLink${state.nextRid++}`;
-        state.rels.push({ id, type: 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink', target: inl.href });
+        state.rels.push({ id, type: 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink', target: inl.href, external: true });
         return `<w:hyperlink r:id="${id}">${docxInline(inl.children, state, style)}</w:hyperlink>`;
       }
       case 'image': return docxImageRun(inl, state);
@@ -471,10 +484,7 @@ function blockToDocx(node, state, ctx) {
       return [`<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid>${grid}</w:tblGrid>${rows.join('')}</w:tbl>`];
     }
     case 'image': {
-      const res = state.ir?.resources?.find((r) => r.id === node.resource_id);
-      const inner = docxImageRun(node, { ...state, ir: state.ir ?? ctx.ir });
-      void res;
-      return [`<w:p><w:r>${inner.replace(/^<w:r>|<\/w:r>$/g, '')}</w:r></w:p>`];
+      return [`<w:p>${docxImageRun(node, state)}</w:p>`];
     }
     case 'code_block': {
       const lines = String(node.text).split('\n');

@@ -1,4 +1,5 @@
 import { readZip } from './util/zip.mjs';
+import { utf16Bom } from './util/encoding.mjs';
 
 /**
  * Format sniffing for `pipe:` inputs (and extensionless files).
@@ -64,8 +65,9 @@ export function sniffFormat(buf) {
 
   // ---- content heuristics (text only) ----
   const sample = buf.subarray(0, Math.min(buf.length, 64 * 1024));
-  if (sample.includes(0)) return null; // binary we do not recognise
-  const text = sample.toString('utf8').replace(/^\uFEFF/, '');
+  const unicode = utf16Bom(sample);
+  if (!unicode && sample.includes(0)) return null; // binary we do not recognise
+  const text = new TextDecoder(unicode ?? 'utf-8').decode(sample);
   const trimmed = text.trimStart();
 
   if (/^<!doctype\s+html/i.test(trimmed) || /^<html[\s>]/i.test(trimmed)) return 'html';

@@ -1,13 +1,14 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { DocError } from '../error.mjs';
 import { dedupeLossy } from '../ir/model.mjs';
 import {
-  readInput, resolveInputFormat, resolveOutputFormat, mergeIRs, parsePipeSpec, isPipeSpec,
+  readInput, resolveInputFormat, resolveOutputFormat, mergeIRs, parsePipeSpec,
 } from './ir-merge.mjs';
 import { sniffFormat } from '../sniff.mjs';
-import { ConverterRegistry, canonicalFormat, formatByExtension } from '../registry.mjs';
+import { ConverterRegistry } from '../registry.mjs';
+import { decodeDocumentText } from '../util/encoding.mjs';
+import { makeTempDir, removeTempDir } from '../util/tempdir.mjs';
 
 /**
  * The engine is deliberately thin: it routes formats, owns the IR lifecycle,
@@ -55,21 +56,14 @@ export async function convertPlan({ plan, registry, core, cancel, hooks }) {
     cancel.throwIfCancelled();
     const loaded = await readInput(input);
 
-    let fmt = input.format ? canonicalFormat(input.format) : null;
-    let via = 'explicit';
-    if (!fmt) {
-      fmt = formatByExtension(input.path) ?? sniffFormat(loaded.bytes);
-      via = fmt ? 'sniff' : null;
-    }
+    const { format, via } = resolveInputFormat(input, { registry });
+    const fmt = format ?? sniffFormat(loaded.bytes);
     if (!fmt) {
       throw new DocError(
         'unsupported_format',
         `cannot determine input format of "${input.path}" (sniffing failed); pass -f FMT`,
         { input: input.path },
       );
-    }
-    if (input.format && !fmt) {
-      throw new DocError('usage_error', `unknown input format "${input.format}"`, { input: input.path });
     }
 
     const parser = registry.resolveParser(fmt);
@@ -103,9 +97,10 @@ export async function convertPlan({ plan, registry, core, cancel, hooks }) {
       hooks.onProgress?.();
     };
 
+    // Binary parsers (ZIP/Office/EPUB) never need a second copy as a string.
+    let decoded;
     const ctx = {
       bytes: loaded.bytes,
-      text: loaded.text,
       input: loaded.display,
       baseDir: loaded.baseDir,
       format: fmt,
@@ -120,6 +115,10 @@ export async function convertPlan({ plan, registry, core, cancel, hooks }) {
       },
     };
 
+    // Do not evaluate text when a delegated parser spreads ctx into a new one.
+    Object.defineProperty(ctx, 'text', {
+      get() { return decoded ??= decodeDocumentText(loaded.bytes, fmt); },
+    });
     let ir;
     try {
       ir = await parser.parse(ctx);
@@ -175,9 +174,9 @@ export async function convertPlan({ plan, registry, core, cancel, hooks }) {
 
   // ----------------------------------------------------------------- render
   enterStage('render', { total: ir.root.length, unit: 'node' });
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'docmux-'));
   const extraLossy = [];
 
+  const tempDir = makeTempDir('docmux-');
   const renderCtx = {
     ir,
     format: outFormat,
@@ -200,32 +199,35 @@ export async function convertPlan({ plan, registry, core, cancel, hooks }) {
     targetFile: null,
   };
 
-  let rendered;
+  let written;
   try {
-    rendered = await renderer.render(renderCtx);
-  } catch (err) {
+    let rendered;
+    try {
+      rendered = await renderer.render(renderCtx);
+    } catch (err) {
+      cancel.throwIfCancelled();
+      if (err instanceof DocError) throw err;
+      throw new DocError('render_error', err?.message ?? String(err), { input: inputs[0]?.path ?? null, cause: err });
+    }
     cancel.throwIfCancelled();
-    if (err instanceof DocError) throw err;
-    const message = err && err.message ? err.message : String(err);
-    throw new DocError('render_error', message, { input: inputs[0]?.path ?? null, cause: err });
-  }
-  cancel.throwIfCancelled();
-  leaveStage('render', { done: ir.root.length });
+    leaveStage('render', { done: ir.root.length });
 
-  if (extraLossy.length) {
-    for (const r of dedupeLossy(extraLossy)) {
-      hooks.onWarning?.({ level: 'warning', code: 'lossy_conversion', fields: r.fields, message: r.detail ?? undefined });
+    if (extraLossy.length) {
+      for (const r of dedupeLossy(extraLossy)) {
+        hooks.onWarning?.({ level: 'warning', code: 'lossy_conversion', fields: r.fields, message: r.detail ?? undefined });
+      }
+      if (plan.global.strictLossy) {
+        throw new DocError('lossy_strict_violation', 'renderer dropped information and --strict-lossy is set', {
+          fields: extraLossy.flatMap((r) => r.fields),
+        });
+      }
     }
-    if (plan.global.strictLossy) {
-      throw new DocError('lossy_strict_violation', 'renderer dropped information and --strict-lossy is set', {
-        fields: extraLossy.flatMap((r) => r.fields),
-      });
-    }
-  }
 
-  // ---------------------------------------------------------------- finalize
-  enterStage('finalize', { total: 1, unit: 'item' });
-  const written = await writeOutput(plan, output, rendered, { tempDir, cancel });
+    enterStage('finalize', { total: 1, unit: 'item' });
+    written = await writeOutput(output, rendered, cancel);
+  } finally {
+    removeTempDir(tempDir);
+  }
   core.setDone('finalize', 1);
   leaveStage('finalize');
   core.finish();
@@ -240,41 +242,39 @@ export async function convertPlan({ plan, registry, core, cancel, hooks }) {
   };
 }
 
-async function writeOutput(plan, output, rendered, { tempDir, cancel }) {
+async function writeOutput(output, rendered, cancel) {
   const spec = parsePipeSpec(output.path, { role: 'output' });
   const target = spec ?? { kind: 'file', path: output.path };
 
-  let data = rendered;
-  if (rendered && typeof rendered === 'object' && !Buffer.isBuffer(rendered) && rendered.written) {
-    // backend renderer wrote a file
-    const wrotePath = rendered.written;
-    if (target.kind === 'file' && path.resolve(target.path) !== path.resolve(wrotePath)) {
-      fs.copyFileSync(wrotePath, target.path);
-      try { fs.unlinkSync(wrotePath); } catch { /* best effort */ }
-      return target.path;
-    }
-    data = fs.readFileSync(wrotePath);
-  }
-
-  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data ?? '', 'utf8');
+  const source = rendered?.written;
   cancel.throwIfCancelled();
-
-  if (target.kind === 'stdout') {
-    await writeStream(process.stdout, buf);
-    return 'pipe:1';
-  }
-  if (target.kind === 'fd') {
-    writeFd(target.fd, buf);
+  if (target.kind !== 'file') {
+    const data = source ? fs.readFileSync(source) : rendered;
+    const buf = Buffer.isBuffer(data) ? data : Buffer.from(data ?? '', 'utf8');
+    if (target.kind === 'stdout') await writeStream(process.stdout, buf);
+    else writeFd(target.fd, buf);
     return `pipe:${target.fd}`;
   }
+  // Stage beside the destination so rename never crosses a filesystem.
+  // A failed write or cancellation leaves an existing destination intact.
+  let staging;
   try {
-    fs.mkdirSync(path.dirname(path.resolve(target.path)), { recursive: true });
-    fs.writeFileSync(target.path, buf);
+    const parent = path.dirname(path.resolve(target.path));
+    fs.mkdirSync(parent, { recursive: true });
+    staging = fs.mkdtempSync(path.join(parent, '.docmux-'));
+    const file = path.join(staging, 'output');
+    if (source) fs.copyFileSync(source, file);
+    else fs.writeFileSync(file, rendered ?? '');
+    cancel.throwIfCancelled();
+    fs.renameSync(file, target.path);
   } catch (err) {
+    if (err instanceof DocError) throw err;
     if (err.code === 'EACCES' || err.code === 'EPERM') {
       throw new DocError('permission_error', `cannot write ${target.path}: ${err.message}`, {});
     }
     throw new DocError('resource_missing', `cannot write ${target.path}: ${err.code ?? err.message}`, {});
+  } finally {
+    if (staging) removeTempDir(staging);
   }
   return target.path;
 }

@@ -1,10 +1,11 @@
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import fs from 'node:fs';
-import os from 'node:os';
 import { DocError } from '../error.mjs';
 import { BackendAdapter, findExecutable, writeTemp } from './adapter.mjs';
 import { serializeIR } from '../ir/serde.mjs';
 import { createHtmlRenderer } from '../formats/html.mjs';
+import { makeTempDir, removeTempDir } from '../util/tempdir.mjs';
 
 const LIBREOFFICE_DIRS = [
   'C:\\Program Files\\LibreOffice\\program',
@@ -13,6 +14,12 @@ const LIBREOFFICE_DIRS = [
   '/usr/local/lib/libreoffice/program',
   '/Applications/LibreOffice.app/Contents/MacOS',
 ];
+
+function officeArgs(dir, format, input) {
+  const profile = pathToFileURL(path.join(dir, 'lo-profile')).href;
+  return ['-env:UserInstallation=' + profile, '--headless', '--norestore',
+    '--convert-to', format, '--outdir', dir, input];
+}
 
 export function createLibreOfficeBackend() {
   const bin = findExecutable('soffice', LIBREOFFICE_DIRS) ?? findExecutable('libreoffice', LIBREOFFICE_DIRS);
@@ -71,7 +78,7 @@ export function createLibreOfficeRenderer(adapter, targetFormat, { intermediate 
         const outFile = path.join(ctx.tempDir, `input.${targetFormat}`);
 
         const result = await adapter.run({
-          args: ['--headless', '--norestore', '--convert-to', targetFormat, '--outdir', ctx.tempDir, inFile],
+          args: officeArgs(ctx.tempDir, targetFormat, inFile),
           onHeartbeat: () => ctx.delegate.heartbeat(),
           cancel: ctx.cancel,
           timeoutMs: ctx.options?.timeoutMs ?? 120000,
@@ -104,11 +111,11 @@ export function createLibreOfficeParser(adapter, sourceFormat, { docxParserFacto
     reason: adapter.reason,
     async parse(ctx) {
       if (!adapter.available) throw new DocError('unsupported_format', adapter.reason ?? 'libreoffice unavailable', { input: ctx.input });
-      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'docmux-delegate-'));
+      const tempDir = makeTempDir('docmux-delegate-');
       try {
         const inFile = writeTemp(tempDir, `input.${sourceFormat}`, ctx.bytes);
         const result = await adapter.run({
-          args: ['--headless', '--norestore', '--convert-to', 'docx', '--outdir', tempDir, inFile],
+          args: officeArgs(tempDir, 'docx', inFile),
           onHeartbeat: () => ctx.delegate?.heartbeat?.(),
           cancel: ctx.cancel,
           timeoutMs: ctx.options?.timeoutMs ?? 120000,
@@ -122,13 +129,12 @@ export function createLibreOfficeParser(adapter, sourceFormat, { docxParserFacto
         const ir = await parser.parse({
           ...ctx,
           bytes,
-          text: bytes.toString('utf8'),
           baseDir: tempDir,
           report: () => {},
         });
         return ir;
       } finally {
-        fs.rmSync(tempDir, { recursive: true, force: true });
+        removeTempDir(tempDir);
       }
     },
   };

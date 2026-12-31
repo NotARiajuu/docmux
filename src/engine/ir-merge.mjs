@@ -84,7 +84,6 @@ export async function readInput(input) {
     const bytes = await readAllStdin();
     return {
       bytes,
-      text: bytes.toString('utf8'),
       display: 'pipe:0',
       baseDir: process.cwd(),
       isPipe: true,
@@ -94,7 +93,6 @@ export async function readInput(input) {
     const bytes = fs.readFileSync(spec);
     return {
       bytes,
-      text: bytes.toString('utf8'),
       display: spec,
       baseDir: path.dirname(path.resolve(spec)),
       isPipe: false,

@@ -1,6 +1,6 @@
 {
   "name": "docmux",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Hub-and-Spoke document conversion engine — one IR, N formats, real per-stage progress (CLI + JSONL/IPC integration API)",
   "type": "module",
   "bin": {

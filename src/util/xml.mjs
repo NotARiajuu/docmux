@@ -28,6 +28,7 @@ export function decodeEntities(s) {
 
 export function escapeXml(s) {
   return String(s)
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]/g, '\ufffd')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')

@@ -10,10 +10,11 @@ export function createTextParser() {
       const paras = text.split(/\n[ \t]*\n/);
       ctx.report(0, paras.length);
       paras.forEach((p, idx) => {
-        if (idx % 20 === 0) ctx.report(idx, paras.length);
+        if (idx % 20 === 0) { ctx.check(); ctx.report(idx, paras.length); }
         const lines = p.split('\n');
         const inlines = [];
         lines.forEach((line, li) => {
+          if (li % 1024 === 0) ctx.check();
           if (li > 0) inlines.push(inlineBreak());
           inlines.push(inlineText(line));
         });

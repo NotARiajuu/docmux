@@ -632,7 +632,7 @@ reg.registerRenderer('xyz', createXyzRenderer());
 | 项 | 值 |
 |---|---|
 | 许可 | [MIT](LICENSE) |
-| 版本 | 0.1.0（见 [CHANGELOG.md](CHANGELOG.md)） |
+| 版本 | 0.2.0（见 [CHANGELOG.md](CHANGELOG.md)） |
 | CI | GitHub Actions，Linux / macOS / Windows × Node 20 / 22 |
 | 设计文档 | [`docs/`](docs/) —— 需求追踪矩阵、ADR、接口契约、任务包、风险清单 |
 
